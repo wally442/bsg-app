@@ -1,64 +1,186 @@
-/* BSG KORA — règles à ne jamais retirer :
-   1. La bibliothèque Supabase est mise en réserve DÈS l'installation (sinon pas de démarrage hors ligne).
-   2. Les fichiers sont installés avec cache 'reload' et lus avec 'no-cache' (sinon l'ancienne version revient).
-   3. Après 4 s on affiche la réserve, mais on GARDE quand même la réponse qui arrive en retard.
-   4. event.waitUntil() est appelé tout de suite, jamais après la fin de l'événement.
-   5. Les données Supabase ne sont jamais mises en cache. */
-const CACHE_NAME = 'bsg-kora-v3-4-horsligne-2026-12-31';
-const APP_SHELL = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
-// Outils extérieurs gardés en réserve pour démarrer sans internet
+
+/* BSG KORA — Service Worker
+   Version V3.4 — 02/01/2027
+   Règles :
+   1. Supabase JS est préchargé à l'installation.
+   2. Installation avec cache reload, lecture réseau no-cache.
+   3. Après 4 secondes, utilisation de la réserve si disponible.
+      La réponse réseau tardive est toujours conservée.
+   4. waitUntil est appelé immédiatement.
+   5. Les données Supabase ne sont jamais mises en cache.
+*/
+'use strict';
+
+const CACHE_NAME = 'bsg-kora-v3-4-horsligne-2027-01-02';
+
+const APP_SHELL = [
+  './',
+  './index.html',
+  './manifest.json',
+  './icon-192.png',
+  './icon-512.png'
+];
+
 const LIBS = [
   'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45',
   'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap'
 ];
-const HOTES = ['cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
+
+const HOTES = new Set([
+  'cdn.jsdelivr.net',
+  'fonts.googleapis.com',
+  'fonts.gstatic.com'
+]);
+
+const DELAI = 4000;
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE_NAME).then(async cache => {
-    await cache.addAll(APP_SHELL.map(u => new Request(u, { cache: 'reload' }))); // toujours la version neuve
-    await cache.add(LIBS[0]);               // indispensable
-    await cache.add(LIBS[1]).catch(() => {}); // police : facultative
-  }).then(() => self.skipWaiting()));
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+
+    await cache.addAll(
+      APP_SHELL.map(url => new Request(url, { cache: 'reload' }))
+    );
+
+    await cache.add(
+      new Request(LIBS[0], { mode: 'cors', cache: 'reload' })
+    );
+
+    await cache.add(
+      new Request(LIBS[1], { mode: 'cors', cache: 'reload' })
+    ).catch(() => {});
+
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', event => {
-  event.waitUntil(
-    caches.keys()
-      .then(keys => Promise.all(keys.filter(k => k.startsWith('bsg-kora-') && k !== CACHE_NAME).map(k => caches.delete(k))))
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+
+    await Promise.all(
+      keys
+        .filter(key => key.startsWith('bsg-kora-') && key !== CACHE_NAME)
+        .map(key => caches.delete(key))
+    );
+
+    await self.clients.claim();
+  })());
 });
 
-async function garder(cle, response) {
+async function garder(request, response) {
+  if (!response || !response.ok) return;
+
   const cache = await caches.open(CACHE_NAME);
-  await cache.put(cle, response).catch(() => {});
+
+  await cache.put(request, response.clone()).catch(() => {});
+}
+
+async function reserve(request) {
+  const cache = await caches.open(CACHE_NAME);
+
+  let cached = await cache.match(request, {
+    ignoreSearch: true
+  });
+
+  if (!cached && request.mode === 'navigate') {
+    cached = await cache.match('./index.html') ||
+             await cache.match('./');
+  }
+
+  return cached || null;
+}
+
+function horsLigne() {
+  return new Response(
+    'BSG KORA est hors ligne. Reconnectez-vous puis réessayez.',
+    {
+      status: 503,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8'
+      }
+    }
+  );
 }
 
 self.addEventListener('fetch', event => {
   const req = event.request;
+
   if (req.method !== 'GET') return;
+
   const url = new URL(req.url);
 
-  // Outils extérieurs : la réserve d'abord
-  if (HOTES.includes(url.hostname)) {
-    event.respondWith(caches.match(req.url).then(cached => cached || fetch(req.url, { mode: 'cors' }).then(res => {
-      if (res.ok) event.waitUntil(garder(req.url, res.clone()));
-      return res;
-    })));
+  // Ressources CDN et polices.
+  if (HOTES.has(url.hostname)) {
+    const travail = (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const cached = await cache.match(req);
+
+      if (cached) return cached;
+
+      const response = await fetch(req, {
+        mode: 'cors'
+      });
+
+      if (response.ok) {
+        await cache.put(req, response.clone()).catch(() => {});
+      }
+
+      return response;
+    })();
+
+    event.waitUntil(
+      travail.then(() => undefined).catch(() => {})
+    );
+
+    event.respondWith(travail);
     return;
   }
-  // Tout le reste d'un autre site (dont Supabase) n'est jamais gardé
+
+  // Supabase et les autres domaines : aucun cache.
   if (url.origin !== self.location.origin) return;
 
-  // L'application : internet d'abord, la réserve si le réseau manque ou traîne
-  const reseau = fetch(req, { cache: 'no-cache' });
-  // Même si la réponse arrive après les 4 secondes, elle est gardée pour la prochaine fois
-  event.waitUntil(reseau.then(res => res.ok ? garder(req, res.clone()) : null).catch(() => {}));
-  const reserve = () => caches.match(req, { ignoreSearch: true })
-    .then(c => c || (req.mode === 'navigate' ? caches.match('./index.html') : undefined));
-  event.respondWith(new Promise((resolve, reject) => {
-    const minuteur = setTimeout(() => reserve().then(c => c && resolve(c)), 4000);
-    reseau.then(res => { clearTimeout(minuteur); resolve(res); })
-      .catch(err => { clearTimeout(minuteur); reserve().then(c => c ? resolve(c) : reject(err)); });
-  }));
+  // Réseau sans cache navigateur.
+  const reseau = fetch(req, {
+    cache: 'no-cache'
+  });
+
+  // La réponse tardive est conservée.
+  event.waitUntil(
+    reseau
+      .then(response => garder(req, response))
+      .catch(() => {})
+  );
+
+  // Réponse réseau ou réserve après 4 secondes.
+  const reponse = new Promise(resolve => {
+    let termine = false;
+
+    const minuterie = setTimeout(async () => {
+      const copie = await reserve(req).catch(() => null);
+
+      if (copie && !termine) {
+        termine = true;
+        resolve(copie);
+      }
+    }, DELAI);
+
+    reseau.then(response => {
+      if (!termine) {
+        termine = true;
+        clearTimeout(minuterie);
+        resolve(response);
+      }
+    }).catch(async () => {
+      if (!termine) {
+        termine = true;
+        clearTimeout(minuterie);
+
+        const copie = await reserve(req).catch(() => null);
+        resolve(copie || horsLigne());
+      }
+    });
+  });
+
+  event.respondWith(reponse);
 });
